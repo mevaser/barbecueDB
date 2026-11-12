@@ -1,66 +1,82 @@
+import os
+import re
+import atexit
 import tkinter as tk
 from tkinter import messagebox
-from pymongo import MongoClient
-
-print("Starting GUI.py...")
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import PyMongoError
 
 # ---------------------------
 # Database Connection
 # ---------------------------
+_mongo_client = None
+_client_uri = None
+
+
+@atexit.register
+def close_connection():
+    global _mongo_client, _client_uri
+    if _mongo_client is not None:
+        _mongo_client.close()
+    _mongo_client = None
+    _client_uri = None
+
+
 def connect_to_mongo():
-    try:
-        client = MongoClient("mongodb://localhost:27017/")
-        db = client["barbecueDB"]
-        return db
-    except Exception as e:
-        messagebox.showerror("Error", f"Cannot connect to MongoDB: {e}")
+    global _mongo_client, _client_uri
+    uri = os.environ.get("BARBECUE_MONGO_URI", "mongodb://127.0.0.1:27018/barbecue_demo_local")
+    if not re.fullmatch(r"mongodb://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?/barbecue_demo_[a-z0-9_]{1,32}", uri):
+        messagebox.showerror("Database configuration", "Set BARBECUE_MONGO_URI to a local barbecue_demo_<name> database.")
         return None
+    try:
+        if uri != _client_uri:
+            close_connection()
+            _mongo_client = MongoClient(uri, serverSelectionTimeoutMS=2000, connectTimeoutMS=2000,
+                                        socketTimeoutMS=4000, directConnection=True)
+            _client_uri = uri
+        db = _mongo_client.get_default_database()
+        db.command("ping")
+        if db.demo_setup.find_one({"_id": "workshop-v1", "ready": True}, {"_id": 1}):
+            return db
+        messagebox.showerror("Database setup", "The selected demo is not ready. Initialize a fresh database with barbecueDB.js.")
+    except (PyMongoError, ValueError):
+        messagebox.showerror("Database unavailable", "Could not reach the local MongoDB demo. Check the server, port and database name.")
+    return None
 
-# ---------------------------
-# Helper Functions for Lookups
-# ---------------------------
-def get_meat_names(meat_ids):
-    """
-    Given a list of meat IDs, return a list of meat type names by querying the 'meats' collection.
-    """
-    db = connect_to_mongo()
-    names = []
-    for mid in meat_ids:
-        meat_doc = db["meats"].find_one({"_id": mid})
-        if meat_doc:
-            # Use the "type" field as the display name
-            names.append(meat_doc.get("type", mid))
-        else:
-            names.append(mid)
-    return names
 
-def get_addition_names(addition_ids):
-    """
-    Given a list of addition IDs, return a list of addition names by querying the 'additions' collection.
-    """
-    db = connect_to_mongo()
-    names = []
-    for aid in addition_ids:
-        addition_doc = db["additions"].find_one({"_id": aid})
-        if addition_doc:
-            names.append(addition_doc.get("name", aid))
-        else:
-            names.append(aid)
-    return names
+def next_id(db, kind):
+    field = {"user": "userSequence", "event": "eventSequence"}[kind]
+    counter = db.demo_setup.find_one_and_update(
+        {"_id": "workshop-v1", "ready": True}, {"$inc": {field: 1}}, return_document=ReturnDocument.AFTER)
+    if counter is None:
+        raise ValueError("The demo database is not initialized.")
+    return f"{kind}_{counter[field]}"
+
+
+def lookup_labels(db, collection, field, identifiers):
+    values = {row["_id"]: row[field] for row in db[collection].find({"_id": {"$in": identifiers}}, {field: 1})}
+    return [values.get(identifier, identifier) for identifier in identifiers]
+
+
+def refresh_participants(db, listbox, mapping, selected_ids=()):
+    selected = set(selected_ids)
+    selected.update(mapping[i][0] for i in listbox.curselection())
+    listbox.delete(0, tk.END)
+    mapping.clear()
+    for i, row in enumerate(db.users.find({}, {"name": 1}).sort("_id", 1)):
+        mapping[i] = (row["_id"], row["name"])
+        listbox.insert(tk.END, row["name"])
+        if row["_id"] in selected:
+            listbox.selection_set(i)
+
 
 # ---------------------------
 # User Management
 # ---------------------------
-def add_user_window(users_listbox):
+def add_user_window(refresh_users_list):
     db = connect_to_mongo()
     if db is None:
         return
-
-    # Function to refresh the users listbox (shows user names)
-    def refresh_users_list():
-        users_listbox.delete(0, tk.END)
-        for user in db["users"].find({}, {"_id": 1, "name": 1}):
-            users_listbox.insert(tk.END, user["name"])
 
     # Prepare lists and mappings for preferences and favorite recipes.
     # For preferences, we pull the "type" field from the meats collection.
@@ -90,30 +106,15 @@ def add_user_window(users_listbox):
         selected_recipe_indices = favorite_recipes_listbox.curselection()
         selected_fav_recipes = [favorite_recipes_mapping[i] for i in selected_recipe_indices]
 
-        # Event history is managed in Mongo and starts as an empty list.
-        event_history = []
-
-        # Generate a custom _id in the format "user_X"
-        max_user_number = 0
-        for user in db["users"].find():
-            if isinstance(user["_id"], str) and user["_id"].startswith("user_"):
-                try:
-                    num = int(user["_id"].split("_")[1])
-                    if num > max_user_number:
-                        max_user_number = num
-                except Exception:
-                    continue
-        new_id = f"user_{max_user_number + 1}"
-
         user_data = {
-            "_id": new_id,
             "name": user_name,
             "preferences": selected_preferences,
-            "favorite_recipes": selected_fav_recipes,
-            "event_history": event_history
+            "favorite_recipes": selected_fav_recipes
         }
 
         try:
+            new_id = next_id(db, "user")
+            user_data["_id"] = new_id
             db["users"].insert_one(user_data)
             messagebox.showinfo("Success", f"User '{user_name}' added with _id: {new_id}!")
             user_name_entry.delete(0, tk.END)
@@ -146,8 +147,7 @@ def add_user_window(users_listbox):
     for recipe in favorite_recipes_list:
         favorite_recipes_listbox.insert(tk.END, recipe)
 
-    # Note: We do not display the event history field in the GUI.
-    # It will be initialized as an empty list in the database.
+    # Attendance history is derived from events by the users_with_history view.
 
     tk.Button(add_user_win, text="Save User", command=save_user_to_mongo)\
         .grid(row=3, column=1, sticky=tk.E, pady=10, padx=5)
@@ -158,21 +158,10 @@ def add_user_window(users_listbox):
 # ---------------------------
 # Create New Event Window (Updated)
 # ---------------------------
-def create_event_window():
+def create_event_window(on_saved=None):
     db = connect_to_mongo()
     if db is None:
         return
-
-    # Get the highest existing _id in the events collection
-    events = db["events"].find()
-    max_id = 0
-    for event in events:
-        try:
-            current_id = int(event["_id"].split("_")[1])
-            max_id = max(max_id, current_id)
-        except (ValueError, KeyError, IndexError):
-            continue
-    new_id = f"event_{max_id + 1}"
 
     # Create mapping dictionaries for meats and side dishes.
     meats_mapping = {}
@@ -181,7 +170,7 @@ def create_event_window():
     create_event_win = tk.Toplevel()
     create_event_win.title("Create Event")
 
-    tk.Label(create_event_win, text=f"New Event ID: {new_id}").grid(row=0, column=0, columnspan=2, pady=5)
+    tk.Label(create_event_win, text="New event").grid(row=0, column=0, columnspan=2, pady=5)
 
     tk.Label(create_event_win, text="Event Name:").grid(row=1, column=0, sticky=tk.W)
     event_name_entry = tk.Entry(create_event_win, width=30)
@@ -221,9 +210,10 @@ def create_event_window():
     tk.Label(create_event_win, text="Select Participants:").grid(row=6, column=0, sticky=tk.W)
     users_listbox = tk.Listbox(create_event_win, selectmode=tk.MULTIPLE, width=30, height=5, exportselection=False)
     users_listbox.grid(row=6, column=1, pady=5)
-    users_cursor = list(db["users"].find({}, {"_id": 1, "name": 1}))
-    for user in users_cursor:
-        users_listbox.insert(tk.END, user["name"])
+    users_mapping = {}
+    def refresh_users():
+        refresh_participants(db, users_listbox, users_mapping)
+    refresh_users()
 
     def save_event_to_mongo():
         event_name = event_name_entry.get().strip()
@@ -242,23 +232,11 @@ def create_event_window():
         selected_addition_indices = side_dishes_listbox.curselection()
         selected_side_dishes = [additions_mapping[i] for i in selected_addition_indices]
 
-        # Rebuild the users mapping from the current users_listbox contents.
-        updated_users_mapping = {}
-        users_cursor = list(db["users"].find({}, {"_id": 1, "name": 1}))
-        for i, user in enumerate(users_cursor):
-            updated_users_mapping[i] = (user["_id"], user["name"])
-
-        selected_user_indices = users_listbox.curselection()
-        try:
-            selected_users = [updated_users_mapping[i] for i in selected_user_indices]
-        except KeyError as e:
-            messagebox.showerror("Error", f"User mapping error: {e}")
-            return
+        selected_users = [users_mapping[i] for i in users_listbox.curselection()]
 
         participants_data = [{"user_id": uid, "name": uname} for (uid, uname) in selected_users]
 
         event_data = {
-            "_id": new_id,
             "name": event_name,
             "date": event_date,
             "location": event_location,
@@ -270,13 +248,16 @@ def create_event_window():
         }
 
         try:
+            event_data["_id"] = next_id(db, "event")
             db["events"].insert_one(event_data)
             messagebox.showinfo("Success", "Event saved to MongoDB!")
             create_event_win.destroy()
+            if on_saved:
+                on_saved()
         except Exception as e:
             messagebox.showerror("Error", f"Failed to save event: {e}")
 
-    tk.Button(create_event_win, text="Add User", command=lambda: add_user_window(users_listbox))\
+    tk.Button(create_event_win, text="Add User", command=lambda: add_user_window(refresh_users))\
         .grid(row=7, column=0, sticky=tk.W, pady=10, padx=5)
     tk.Button(create_event_win, text="Save to Mongo", command=save_event_to_mongo)\
         .grid(row=7, column=1, sticky=tk.E, pady=10, padx=5)
@@ -418,21 +399,18 @@ def edit_event_window(event_id, events_listbox, details_text):
     tk.Label(edit_win, text="Select Participants:").grid(row=6, column=0, sticky=tk.W)
     users_listbox = tk.Listbox(edit_win, selectmode=tk.MULTIPLE, width=30, height=5, exportselection=False)
     users_listbox.grid(row=6, column=1, pady=5)
-    users = list(db["users"].find({}, {"_id": 1, "name": 1}))
-    current_user_ids = [participant.get("user_id") for participant in event.get("participants", [])]
-    for i, user in enumerate(users):
-        users_listbox.insert(tk.END, user["name"])
-        users_mapping[i] = (user["_id"], user["name"])
-        if user["_id"] in current_user_ids:
-            users_listbox.selection_set(i)
+    def refresh_users():
+        refresh_participants(db, users_listbox, users_mapping)
+    current_user_ids = [participant["user_id"] for participant in event.get("participants", [])]
+    refresh_participants(db, users_listbox, users_mapping, current_user_ids)
 
-    tk.Button(edit_win, text="Add User", command=lambda: add_user_window(users_listbox))\
+    tk.Button(edit_win, text="Add User", command=lambda: add_user_window(refresh_users))\
         .grid(row=7, column=0, sticky=tk.W, pady=10, padx=5)
 
     def save_edited_event():
-        new_name = event_name_entry.get()
-        new_date = event_date_entry.get()
-        new_location = event_location_entry.get()
+        new_name = event_name_entry.get().strip()
+        new_date = event_date_entry.get().strip()
+        new_location = event_location_entry.get().strip()
         selected_meat_indices = meats_listbox.curselection()
         selected_meats = [meats_mapping[i] for i in selected_meat_indices]
         selected_addition_indices = side_dishes_listbox.curselection()
@@ -456,7 +434,12 @@ def edit_event_window(event_id, events_listbox, details_text):
             "participants": participants_data
         }
         try:
-            db["events"].update_one({"_id": event_id}, {"$set": update_data})
+            result = db["events"].update_one({"_id": event_id}, {"$set": update_data})
+            if not result.matched_count:
+                messagebox.showerror("Edit event", "This event no longer exists.")
+                edit_win.destroy()
+                refresh_events_list(events_listbox, details_text)
+                return
             messagebox.showinfo("Success", "Event updated successfully!")
             edit_win.destroy()
             refresh_events_list(events_listbox, details_text)
@@ -493,7 +476,7 @@ def main_window():
     button_frame.pack(pady=10)
 
     tk.Button(button_frame, text="Refresh Events", command=lambda: refresh_events_list(events_listbox, details_text)).grid(row=0, column=0, padx=5)
-    tk.Button(button_frame, text="Create Event", command=create_event_window).grid(row=0, column=1, padx=5)
+    tk.Button(button_frame, text="Create Event", command=lambda: create_event_window(lambda: refresh_events_list(events_listbox, details_text))).grid(row=0, column=1, padx=5)
     tk.Button(button_frame, text="Edit Event", command=lambda: edit_selected_event(events_listbox, details_text)).grid(row=0, column=2, padx=5)
     tk.Button(button_frame, text="Delete Event", command=lambda: delete_selected_event(events_listbox, details_text)).grid(row=0, column=3, padx=5)
     tk.Button(button_frame, text="Exit", command=root.destroy).grid(row=0, column=4, padx=5)
@@ -549,16 +532,14 @@ def main_window():
         details_str += "Menu:\n"
         menu = event_data.get("menu", {})
 
-        # Process meats: if stored as IDs (starting with "meat_"), look up names.
+        # Preserve menu order when resolving stored IDs or legacy labels.
         meats = menu.get("meats", [])
-        if meats and all(m.startswith("meat_") for m in meats):
-            meats = get_meat_names(meats)
+        meats = lookup_labels(db, "meats", "type", meats)
         details_str += "  Meats: " + ", ".join(meats) + "\n"
 
         # Process side dishes similarly.
         side_dishes = menu.get("side_dishes", [])
-        if side_dishes and all(s.startswith("addition_") for s in side_dishes):
-            side_dishes = get_addition_names(side_dishes)
+        side_dishes = lookup_labels(db, "additions", "name", side_dishes)
         details_str += "  Side Dishes: " + ", ".join(side_dishes) + "\n\n"
 
         participants = event_data.get("participants", [])
